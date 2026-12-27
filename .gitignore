@@ -1,0 +1,12 @@
+# Build output
+/yamabiko
+*.test
+
+# Go
+/bin/
+/dist/
+
+# Local
+*.log
+*.pcap
+/.scratch/
