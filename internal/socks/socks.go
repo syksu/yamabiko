@@ -644,9 +644,9 @@ func (s *Server) dial(ctx context.Context, target string) (net.Conn, error) {
 }
 
 // clientRW reads from a bufio.Reader (so bytes buffered during the handshake are
-// not lost) and writes to the underlying conn. It has no Cut: a system does not
-// send a reset behind what was written before. Where the far end breaks off,
-// the client has all that came of it, and an end.
+// not lost) and writes to the underlying conn. It has no Cut: a system does not send
+// a reset behind what was written before, and Windows throws away for one what has not
+// been read. Where the far end breaks off, the client has all that came of it, and an end.
 type clientRW struct {
 	r *bufio.Reader
 	c net.Conn

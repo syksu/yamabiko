@@ -185,7 +185,7 @@ func writeCheckedConfig(cfgPath, text string) error {
 	if err != nil {
 		return fmt.Errorf("the config would be invalid: %w", err)
 	}
-	return writeFileAtomic(cfgPath, []byte(text), 0o600)
+	return conf.Replace(cfgPath, []byte(text), 0o600)
 }
 
 // socksLinks are the links a device on this network imports a key with:
@@ -285,8 +285,8 @@ func lanAddrs() []netip.Addr {
 
 // lanInterface says whether an interface is one other devices share:
 // connected, and a broadcast network with a hardware address (Ethernet,
-// Wi-Fi, a bridge). A tunnel's adapter -- another VPN's, or tsubasa's own --
-// has an address that is private
+// Wi-Fi, a bridge). A tunnel's adapter -- another VPN's, or tsubasa's own,
+// which on FreeBSD is a broadcast one too -- has an address that is private
 // and that nothing on the LAN reaches, and no hardware address; an adapter
 // with no cable or no network is not running.
 func lanInterface(f net.Flags, hardwareAddr bool) bool {

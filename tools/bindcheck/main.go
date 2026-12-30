@@ -4,8 +4,9 @@
 // binds no socket anywhere but the loopback, and names what tried to.
 //
 // A test that listens on another of the host's addresses, or on all of them,
-// opens a port to the network; this refuses the bind and shows where it came
-// from. Nothing in go test's output shows it.
+// has the system's firewall ask the person at the screen whether to allow it
+// (Windows, macOS), and ask again for every new test binary, which go test
+// makes at a new path each time. Nothing in go test's output shows it.
 //
 //	go run ./tools/bindcheck [packages]     (./... when none are given)
 //
@@ -25,7 +26,7 @@ import (
 	"strings"
 )
 
-const hook = `//go:build linux
+const hook = `//go:build unix || windows
 
 package net
 
@@ -142,7 +143,7 @@ func toolchain() (string, error) {
 	if from == "" || err != nil {
 		return "", fmt.Errorf("no Go toolchain to copy, or no cache directory (%v)", err)
 	}
-	to := filepath.Join(cache, "yamabiko-bindcheck", env("GOVERSION")+"-linux-amd64")
+	to := filepath.Join(cache, "tsubasa-bindcheck", env("GOVERSION")+"-"+env("GOOS")+"-"+env("GOARCH"))
 	if _, err := os.Stat(filepath.Join(to, "ready")); err == nil {
 		return to, nil
 	}

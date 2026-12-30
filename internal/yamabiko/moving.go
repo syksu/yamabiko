@@ -3,6 +3,7 @@
 package yamabiko
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,16 +25,16 @@ import (
 // movingParts is what a move needs of the run that started.
 type movingParts struct {
 	doc       *conf.Doc
-	cfgPath   string
+	how       string       // spokenWith(doc)
 	cfg       relay.Config // the base: routers, FEC, ...; a node's own settings go over it
 	nodes     []subscribe.Node
 	haveNode  bool
 	active    string
 	exitNames []string
 	addrs     []*net.UDPAddr // the exits, in order
-	pinned    []*net.UDPAddr // outside the tunnel since the start
+	servers   *addrSet       // outside the tunnel since the start; and those that are kept there since
 	keepalive time.Duration
-	hosts     func() *netcfg.HostRoutes // the names desk's single-address routes, if it runs
+	keep      func(server netip.Addr) error // makes a route that keeps it outside
 	devName   string
 	// systemAdapter: the adapter is the system's, as a phone's VPN service
 	// has it. The system keeps this program's own sockets outside it, so a
@@ -42,117 +43,275 @@ type movingParts struct {
 	known         map[string]*net.UDPAddr // the nodes' servers as they were resolved at the start: with such an adapter, whose names these are to be asked of
 }
 
+// addrSet is a set of addresses, kept and asked at once by several.
+type addrSet struct{ sync.Map }
+
+func newAddrSet(list []*net.UDPAddr) *addrSet {
+	s := new(addrSet)
+	for _, a := range list {
+		if ip, ok := netip.AddrFromSlice(a.IP); ok {
+			s.Store(ip.Unmap(), true)
+		}
+	}
+	return s
+}
+
+func (s *addrSet) has(a netip.Addr) bool {
+	_, ok := s.Load(a)
+	return ok
+}
+
 // newMovingTunnel is a client that can move while the run lasts: between
 // the exits (one password and transport), or between the nodes (each its
 // own), as the config has them.
 func newMovingTunnel(ctx context.Context, mux *tunMux, p movingParts) *liveClient {
-	names := slices.Clone(p.exitNames)
-	if p.haveNode {
-		names = names[:0]
-		for _, n := range p.nodes {
-			names = append(names, n.Name)
-		}
-	}
-	l := newLiveClient(ctx, mux, names, p.haveNode, p.active)
+	l := newLiveClient(ctx, mux, p.names(), p.haveNode, p.active)
+	p.how = spokenWith(p.doc)
+	l.parts.Store(&p)
 	l.chosen = !p.haveNode || strings.TrimSpace(p.doc.Str("active", "")) != "" // the exits try one another by themselves
 
 	var pinMu sync.Mutex
-	pinned := map[netip.Addr]bool{}
-	for _, a := range p.pinned {
-		if ip, ok := netip.AddrFromSlice(a.IP); ok {
-			pinned[ip.Unmap()] = true
-		}
+	outside := func(ip netip.Addr) bool {
+		return p.systemAdapter || p.servers.has(ip) || netcfg.Near(p.devName, ip)
 	}
-	var own *netcfg.HostRoutes // when the names desk keeps none
 	pin := func(a *net.UDPAddr) error {
-		ip, ok := netip.AddrFromSlice(a.IP)
-		if !ok {
+		ip := a.AddrPort().Addr().Unmap().WithZone("")
+		if !ip.IsValid() {
 			return fmt.Errorf("bad address %v", a)
 		}
-		ip = ip.Unmap()
 		pinMu.Lock()
 		defer pinMu.Unlock()
-		if pinned[ip] || p.systemAdapter || netcfg.Near(p.devName, ip) {
+		if p.systemAdapter {
+			p.servers.Store(ip, true) // the desk is not to have it go anywhere
+		}
+		if outside(ip) {
 			return nil
 		}
-		if !ip.Is4() {
-			return fmt.Errorf("%v was not resolvable at the start, and an IPv6 server can only be kept outside the tunnel then: restart to use it", ip)
-		}
-		h := p.hosts()
-		if h == nil {
-			if own == nil {
-				var err error
-				if own, err = netcfg.NewHostRoutes(p.devName); err != nil {
-					return err
-				}
-				context.AfterFunc(ctx, own.Close)
-			}
-			h = own
-		}
-		if err := h.Set(ip, false); err != nil && !errors.Is(err, netcfg.ErrHostRouteTaken) { // one that is there leads outside too
+		if err := p.keep(ip); err != nil {
 			return err
 		}
-		pinned[ip] = true
+		p.servers.Store(ip, true)
 		return nil
 	}
-
-	if p.haveNode {
-		l.build = func(name string, port *tunPort) (relay.Transport, int, error) {
-			nodes := p.nodes
-			if p.cfgPath != "" { // as the config says now: a subscription may have changed it
-				if d, err := conf.ParseFile(p.cfgPath); err == nil {
-					if ns, err := nodesFromDoc(d); err == nil {
-						nodes = ns
-					}
-				}
-			}
-			i := slices.IndexFunc(nodes, func(n subscribe.Node) bool { return n.Name == name })
-			if i < 0 {
-				return nil, 0, errors.New("no such node in the config")
-			}
-			nb := applyNode(p.cfg, nodes[i], p.cfg.PSK)
-			if err := nb.Cfg.Validate(); err != nil {
-				return nil, 0, err
-			}
-			a := p.known[nb.Addr]
-			if a == nil {
-				var err error
-				if a, err = net.ResolveUDPAddr("udp", nb.Addr); err != nil {
-					return nil, 0, err
-				}
-			}
-			if err := pin(a); err != nil {
-				return nil, 0, err
-			}
-			if err := wireOutside(nb.Cfg.Control, a, p.devName); err != nil {
-				return nil, 0, err
-			}
-			nb.Cfg.Also = slices.DeleteFunc(nb.Cfg.Also, func(a netip.AddrPort) bool {
-				err := pin(net.UDPAddrFromAddrPort(a))
-				if err != nil {
-					log.Printf("yamabiko: node %q goes without its way by %v: %v", name, a, err)
-				}
-				return err != nil
-			})
-			log.Printf("yamabiko: reaching node %q via %s (transport=%s obfs=%v)", name, a, nodes[i].Transport, nb.Cfg.Obfs)
-			return nodeClient(nb, a, port, p.keepalive), slices.Index(names, name), nil
+	l.pin = pin
+	l.pin4 = func(a *net.UDPAddr) error {
+		if ip := a.AddrPort().Addr().Unmap().WithZone(""); !ip.Is4() && !outside(ip) {
+			return fmt.Errorf("no route is made for %v", ip)
 		}
-		return l
+		return pin(a)
 	}
-	l.build = func(name string, port *tunPort) (relay.Transport, int, error) {
-		i := slices.Index(p.exitNames, name)
-		if i < 0 || i >= len(p.addrs) {
-			return nil, 0, errUnknownTarget
-		}
-		// The same transport the run settled on, starting at that exit (the
-		// others stay its fall-backs, as at the start).
-		rot := append(slices.Clone(p.addrs[i:]), p.addrs[:i]...)
-		if err := wireOutside(p.cfg.Control, rot[0], p.devName); err != nil {
-			return nil, 0, err
-		}
-		return relay.NewPacketClient(port, rot, p.cfg, p.keepalive), i, nil
+	l.links = func() map[netip.AddrPort][]string { return l.parts.Load().links(ctx) }
+	l.build = func(name string, port *tunPort) (relay.Transport, []string, error) {
+		return l.parts.Load().client(name, port, pin)
 	}
 	return l
+}
+
+// names is the exits or the nodes, in the order of the configuration.
+func (p *movingParts) names() []string {
+	if !p.haveNode {
+		return slices.Clone(p.exitNames)
+	}
+	var names []string
+	for _, n := range p.nodes {
+		names = append(names, n.Name)
+	}
+	return names
+}
+
+func (p *movingParts) node(name string) (n subscribe.Node, ok bool) {
+	i := slices.IndexFunc(p.nodes, func(n subscribe.Node) bool { return n.Name == name })
+	if i < 0 {
+		return n, false
+	}
+	return p.nodes[i], true
+}
+
+// said is the exit that the configuration says is in use.
+func (p *movingParts) said() string { return strings.TrimSpace(p.doc.Str("active", "")) }
+
+// rotated is the exits from that of name on: the others stay its fall-backs.
+func (p *movingParts) rotated(name string) (names []string, at []*net.UDPAddr) {
+	i := slices.Index(p.exitNames, name)
+	if i < 0 || i >= len(p.addrs) {
+		return nil, nil
+	}
+	return append(slices.Clone(p.exitNames[i:]), p.exitNames[:i]...), append(slices.Clone(p.addrs[i:]), p.addrs[:i]...)
+}
+
+// made is of what the client for name is; the zero value for a name that is none here.
+func (p *movingParts) made(name string) made {
+	how := p.how
+	if p.haveNode {
+		n, ok := p.node(name)
+		if !ok {
+			return made{}
+		}
+		with := fmt.Sprintf("%q %q %q", n.Server, cmp.Or(n.Password, configPassword(p.doc)), n.Via)
+		n.Name, n.Server, n.Password, n.Via = "", "", "", ""
+		return made{with, fmt.Sprintf("%+v ", n) + how}
+	}
+	_, to := p.rotated(name)
+	if to == nil {
+		return made{}
+	}
+	return made{fmt.Sprintf("%v %q", to, configPassword(p.doc)), how}
+}
+
+// config is what the client for name goes by.
+func (p *movingParts) config(name string, pin func(*net.UDPAddr) error) (relay.Config, error) {
+	if !p.haveNode {
+		return p.cfg, nil
+	}
+	n, ok := p.node(name)
+	if !ok {
+		return relay.Config{}, errors.New("no such node in the config")
+	}
+	nb := p.shaped(n, pin)
+	return nb.Cfg, nb.Cfg.Validate()
+}
+
+// shaped is what the client for a node is made with, less the further ways to it that cannot be
+// kept outside the tunnel.
+func (p *movingParts) shaped(n subscribe.Node, pin func(*net.UDPAddr) error) nodeBuild {
+	nb := applyNode(p.cfg, n, p.cfg.PSK)
+	nb.Cfg.Also = slices.DeleteFunc(nb.Cfg.Also, func(a netip.AddrPort) bool {
+		err := pin(net.UDPAddrFromAddrPort(a))
+		if err != nil {
+			log.Printf("yamabiko: node %q goes without its way by %v: %v", n.Name, a, err)
+		}
+		return err != nil
+	})
+	return nb
+}
+
+// client makes the client for name, on port.
+func (p *movingParts) client(name string, port *tunPort, pin func(*net.UDPAddr) error) (t relay.Transport, exits []string, err error) {
+	if !p.haveNode {
+		names, to := p.rotated(name)
+		if to == nil {
+			return nil, nil, errUnknownTarget
+		}
+		for _, a := range to {
+			if err := pin(a); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := wireOutside(p.cfg.Control, to[0], p.devName); err != nil {
+			return nil, nil, err
+		}
+		return relay.NewPacketClient(port, to, p.cfg, p.keepalive), names, nil
+	}
+	n, ok := p.node(name)
+	if !ok {
+		return nil, nil, errors.New("no such node in the config")
+	}
+	nb := applyNode(p.cfg, n, p.cfg.PSK)
+	if err := nb.Cfg.Validate(); err != nil {
+		return nil, nil, err
+	}
+	a := p.known[nb.Addr]
+	if a == nil {
+		if a, err = serverAddr(nb.Addr); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := pin(a); err != nil {
+		return nil, nil, err
+	}
+	if err := wireOutside(nb.Cfg.Control, a, p.devName); err != nil {
+		return nil, nil, err
+	}
+	nb = p.shaped(n, pin)
+	log.Printf("yamabiko: reaching node %q via %s (transport=%s obfs=%v)", name, a, n.Transport, nb.Cfg.Obfs)
+	return nodeClient(nb, a, port, p.keepalive), nil, nil
+}
+
+// goByDoc has the clients be those of d, which comes to pre.
+func (l *liveClient) goByDoc(d *conf.Doc, pre *prepared) error {
+	p := *l.parts.Load()
+	run := p.cfg
+	p.doc, p.cfg, p.nodes, p.haveNode, p.active = d, pre.cfg, pre.nodes, pre.haveNode, pre.active
+	p.exitNames, p.addrs, p.keepalive = pre.exitNames, pre.addrs, d.Dur("keepalive", defaultKeepalive)
+	p.cfg.Router, p.cfg.Servers, p.cfg.Control = run.Router, run.Servers, run.Control
+	if err := l.goBy(p); err != nil {
+		return err
+	}
+	go func() { // what is new is outside the tunnel from now on, as what there was at the start is
+		for _, a := range nodeAddrs(l.ctx, p.nodes, p.devName) {
+			if err := l.pin(a); err != nil && l.ctx.Err() == nil {
+				log.Printf("yamabiko: %v is not kept outside the tunnel: %v", a, err)
+			}
+		}
+	}()
+	return nil
+}
+
+// defaultKeepalive is how often a session that says nothing is kept alive, if no other time is set.
+const defaultKeepalive = 15 * time.Second
+
+// lookupServer finds the addresses of a server's name: beside the tunnel, where yamabiko has an
+// adapter up. The system asks through that by then, and the server may be the one that is to carry it.
+func lookupServer(ctx context.Context, host string) ([]netip.Addr, error) {
+	if n := theNode.Load(); n != nil {
+		if a, err := n.lookup(ctx, host); err == nil {
+			return a, nil
+		}
+	}
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// serverAddr is the address of a server, as host:port.
+func serverAddr(server string) (*net.UDPAddr, error) {
+	host, port, err := net.SplitHostPort(server)
+	if _, literal := netip.ParseAddr(host); err != nil || literal == nil || host == "" {
+		return net.ResolveUDPAddr("udp", server)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ips, err := lookupServer(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	return net.ResolveUDPAddr("udp", net.JoinHostPort(first4(ips).String(), port))
+}
+
+// first4 is the first IPv4 address of ips, or the first.
+func first4(ips []netip.Addr) netip.Addr {
+	if i := slices.IndexFunc(ips, func(a netip.Addr) bool { return a.Unmap().Is4() }); i >= 0 {
+		return ips[i].Unmap()
+	}
+	return ips[0]
+}
+
+// links is the names by the addresses that their links go to.
+func (p *movingParts) links(ctx context.Context) map[netip.AddrPort][]string {
+	if p.haveNode {
+		return linksOf(p.nodes, resolveNodes(ctx, p.nodes))
+	}
+	at := map[netip.AddrPort][]string{}
+	for i, a := range p.addrs {
+		to := netip.AddrPortFrom(a.AddrPort().Addr().Unmap(), uint16(a.Port))
+		at[to] = append(at[to], p.exitNames[i])
+	}
+	return at
+}
+
+// linksOf is the nodes by the addresses their links go to, their servers resolved. A link by way
+// of relays goes to the first of those, and says nothing of where its server is.
+func linksOf(nodes []subscribe.Node, servers map[string]*net.UDPAddr) map[netip.AddrPort][]string {
+	at := map[netip.AddrPort][]string{}
+	for _, n := range nodes {
+		a := servers[n.Server]
+		if a == nil || n.Via != "" {
+			continue
+		}
+		for _, w := range append(n.Ways(), a.AddrPort()) {
+			to := netip.AddrPortFrom(w.Addr().Unmap(), cmp.Or(w.Port(), uint16(a.Port)))
+			at[to] = append(at[to], n.Name)
+		}
+	}
+	return at
 }
 
 // nodeClient is the client for a node at a resolved address.
@@ -160,14 +319,14 @@ func nodeClient(nb nodeBuild, a *net.UDPAddr, port *tunPort, keepalive time.Dura
 	if w := relay.ObfsWarning(nb.Cfg.Obfs || nb.Cfg.Look != "", a.String()); w != "" {
 		log.Printf("yamabiko: %s", w)
 	}
-	if w := relay.FakeTCPWarning(nb.Cfg.Transport, nb.Cfg.Obfs, nb.Cfg.ObfsPrefix, nb.Cfg.Look, a.String()); w != "" {
+	if w := relay.PrefixWarning(nb.Cfg.Transport, nb.Cfg.Obfs, nb.Cfg.ObfsPrefix, nb.Cfg.Look, a.String()); w != "" {
 		log.Printf("yamabiko: %s", w)
 	}
 	if nb.Via != nil {
 		// The node's wire settings are for the hop to the first relay.
 		hop, inner := nb.Cfg, nb.Cfg
 		hop.PSK = nb.Via
-		inner.MaxWire, _ = relay.CarriedSizes(nb.Cfg.MaxWire)
+		inner.MaxWire, _ = relay.CarriedSizes(nb.Cfg.MostUp())
 		return relay.NewCarriedClientVia(port, []*net.UDPAddr{a}, hop, inner, keepalive)
 	}
 	return relay.NewPacketClient(port, []*net.UDPAddr{a}, nb.Cfg, keepalive)
@@ -190,18 +349,13 @@ func resolveNodes(ctx context.Context, nodes []subscribe.Node) map[string]*net.U
 			if err != nil {
 				return
 			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			if err != nil || len(ips) == 0 {
+			ips, err := []netip.Addr(nil), error(nil)
+			if ip, literal := netip.ParseAddr(host); literal == nil {
+				ips = append(ips, ip)
+			} else if ips, err = lookupServer(ctx, host); err != nil || len(ips) == 0 {
 				return
 			}
-			ip := ips[0]
-			for _, c := range ips {
-				if c.Unmap().Is4() {
-					ip = c
-					break
-				}
-			}
-			a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(ip.Unmap().String(), port))
+			a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(first4(ips).String(), port))
 			if err != nil {
 				return
 			}

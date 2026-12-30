@@ -5,8 +5,8 @@ package yamabiko
 import (
 	"fmt"
 	"net/http"
-	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,8 +15,6 @@ import (
 	"github.com/syksu/tsubasa/crypto"
 	"github.com/syksu/tsubasa/relay"
 	"github.com/syksu/tsubasa/subscribe"
-	"github.com/syksu/yamabiko/internal/approute"
-	"github.com/syksu/yamabiko/internal/names"
 )
 
 const maxConfiguredNodes = 4096
@@ -55,13 +53,13 @@ func pskFor(password string) []byte {
 // nodesFromDoc parses the optional `nodes` list (tsubasa:// URIs) into specs.
 func nodesFromDoc(d *conf.Doc) ([]subscribe.Node, error) {
 	var out []subscribe.Node
-	for _, uri := range d.Strs("nodes") {
+	for i, uri := range d.Strs("nodes") {
 		if strings.TrimSpace(uri) == "" {
 			continue
 		}
 		n, err := subscribe.ParseURI(uri)
 		if err != nil {
-			return nil, fmt.Errorf("node %q: %w", uri, err)
+			return nil, fmt.Errorf("node %d: %w", i+1, err)
 		}
 		out = append(out, n)
 		if len(out) > maxConfiguredNodes {
@@ -151,73 +149,15 @@ func shapeNode(base relay.Config, n subscribe.Node, psk []byte) nodeBuild {
 		cfg.OnReport = cardOf(n.Name)
 	}
 	cfg.PSK = psk
-	cfg.Obfs = n.Obfs
-	if n.ObfsPrefix != "" {
-		cfg.ObfsPrefix = n.ObfsPrefix
-	}
+	cfg.Obfs, cfg.ObfsPrefix = n.Obfs, "" // a link says that it is on, and the wire how it begins
 	// The look is the node's too: one node may have it and the next not.
-	cfg.Look, cfg.LookName = n.Look, ""
+	cfg.Look, cfg.LookName, cfg.TwoKeys = n.Look, "", n.Hello == "browser"
 	if n.Look != "" {
 		cfg.LookName, cfg.Obfs = n.SNI, false // in the obfuscation's place
 	}
 	cfg.Transport = relayTransportForYamabiko(n.Transport)
 	cfg.Also = n.Ways()
 	return nodeBuild{Cfg: cfg, Addr: n.Server}
-}
-
-// appPolicy is the policy of [apps], whose lists count where it is enabled, and
-// of the rules about addresses, which need no [apps].
-func appPolicy(d *conf.Doc, addrRules []string) (*approute.Policy, error) {
-	p := approute.NewPolicy(nil, nil, nil)
-	if d.Bool("apps.enabled", false) {
-		p = approute.NewPolicy(d.Strs("apps.direct"), d.Strs("apps.smart"), d.Strs("apps.proxy"))
-	}
-	return p, applyRules(p, addrRules)
-}
-
-// applyRules loads the rules about addresses into a policy, one per line:
-// "cidr,8.8.8.0/24,direct" sends a destination range to a bucket. The rules
-// about names (domain, suffix, keyword, list) are the names desk's, and are
-// passed over here.
-func applyRules(p *approute.Policy, raw []string) error {
-	for _, line := range raw {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || names.IsNameRule(ruleKind(line)) {
-			continue
-		}
-		parts := strings.SplitN(line, ",", 3)
-		if len(parts) != 3 {
-			return fmt.Errorf("route rule %q must be type,value,bucket", line)
-		}
-		val := strings.TrimSpace(parts[1])
-		b, ok := parseBucket(strings.TrimSpace(parts[2]))
-		if !ok {
-			return fmt.Errorf("route rule %q has invalid bucket %q", line, strings.TrimSpace(parts[2]))
-		}
-		switch strings.ToLower(strings.TrimSpace(parts[0])) {
-		case "cidr", "ip-cidr", "ip":
-			pfx, err := netip.ParsePrefix(val)
-			if err != nil {
-				return fmt.Errorf("route rule %q has invalid CIDR %q", line, val)
-			}
-			p.AddCIDRRule(pfx, b)
-		default:
-			return fmt.Errorf("route rule %q has invalid type %q", line, strings.TrimSpace(parts[0]))
-		}
-	}
-	return nil
-}
-
-func parseBucket(s string) (approute.Bucket, bool) {
-	switch strings.ToLower(s) {
-	case "direct":
-		return approute.Direct, true
-	case "smart":
-		return approute.Smart, true
-	case "proxy":
-		return approute.Proxy, true
-	}
-	return approute.Proxy, false
 }
 
 // mergeNodeURIs appends fetched node URIs to existing, de-duplicating by URI so
@@ -278,24 +218,20 @@ func applySubscription(d *conf.Doc, url string, fetched []subscribe.Node, now ti
 }
 
 // startOnNode records name as the node yamabiko starts on, for POST /switch
-// with a node that the running yamabiko cannot move to. The caller holds the
-// config lock. On failure code is the HTTP status that says why.
+// with a node that the running yamabiko cannot move to; "" is for no exit, where the
+// config names none. The caller holds the config lock. On failure code is the HTTP status
+// that says why.
 func startOnNode(cfgPath, name string) (note string, code int, err error) {
 	d, err := conf.ParseFile(cfgPath)
 	if err != nil {
 		return "", http.StatusInternalServerError, err
 	}
-	nodes, err := nodesFromDoc(d)
-	if err != nil {
+	if _, err := nodesFromDoc(d); err != nil {
 		return "", http.StatusInternalServerError, err
 	}
-	found := false
-	for _, n := range nodes {
-		if n.Name == name {
-			found = true
-		}
-	}
-	if !found || name == "" {
+	all, _, _ := checkTargets(d) // the nodes, or without any the exits
+	found := goesInside(name) || name == "" && noExit(d) || slices.ContainsFunc(all, func(n subscribe.Node) bool { return n.Name == name })
+	if !found {
 		return "", http.StatusBadRequest, fmt.Errorf("unknown exit %s", name)
 	}
 	f := fieldsFromDoc(d)
@@ -308,7 +244,7 @@ func startOnNode(cfgPath, name string) (note string, code int, err error) {
 	if err != nil {
 		return "", http.StatusInternalServerError, fmt.Errorf("composed config invalid: %w", err)
 	}
-	if err := writeFileAtomic(cfgPath, []byte(toml), 0o600); err != nil {
+	if err := conf.Replace(cfgPath, []byte(toml), 0o600); err != nil {
 		return "", http.StatusInternalServerError, err
 	}
 	return fmt.Sprintf("yamabiko starts on %q the next time it starts", name), http.StatusAccepted, nil

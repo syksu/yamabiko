@@ -14,7 +14,6 @@ import (
 	"github.com/syksu/tsubasa/crypto"
 	"github.com/syksu/tsubasa/netcfg"
 	"github.com/syksu/tsubasa/relay"
-	"github.com/syksu/yamabiko/internal/names"
 )
 
 const maxYamabikoMTU = 65535
@@ -29,13 +28,13 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		"subscription.nodes": true,
 		"names.domestic":     true, "names.probe": true,
 		"socks.allow": true, "socks.no-key": true,
-		"gateway.lan": true,
+		"gateway.lan": true, "tproxy.lan": true,
 	}
 	for _, key := range d.Keys() {
 		if !knownKeys[key] && !strings.HasPrefix(key, socksKeysTable) && !strings.HasPrefix(key, lanesTable) {
 			return fmt.Errorf("unknown config key %q", key)
 		}
-		if d.IsArray(key) && !arrayKeys[key] {
+		if d.IsArray(key) && !arrayKeys[key] && !strings.HasPrefix(key, lanesTable) {
 			return fmt.Errorf("config key %q must be a scalar", key)
 		}
 	}
@@ -90,10 +89,10 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		}
 	}
 	for _, key := range []string{
-		"calibrate", "pmtu", "verbose", "reorder",
+		"calibrate", "pmtu", "verbose", "reorder", "renew-flows",
 		"fec.enabled", "fec.harq", "cc.enabled", "cc.compete", "obfs.enabled",
 		"route.china-direct", "apps.enabled", "names.enabled", "names.auto", "names.remember",
-		"streams.tcp", "streams.udp", "streams.http3", "gateway.enabled",
+		"streams.tcp", "streams.udp", "streams.http3", "let-in", "gateway.enabled",
 	} {
 		if _, err := docBool(d, key); err != nil {
 			return err
@@ -117,12 +116,9 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		Win: win, MaxWire: mtu, Policy: pol,
 		FEC:  relay.FECConfig{Enabled: d.Bool("fec.enabled", false), MaxGen: fecGen, MinRedundancy: fecMin, ResidualTarget: fecTarget, HARQ: d.Bool("fec.harq", true)},
 		CC:   d.Bool("cc.enabled", false),
-		Obfs: d.Bool("obfs.enabled", false), ObfsPrefix: d.Str("obfs.prefix", "none"),
+		Obfs: d.Bool("obfs.enabled", false), ObfsPrefix: d.Str("obfs.prefix", ""),
 		Look: configLook(d), LookName: configLookName(d),
 		Transport: relayTransportForYamabiko(tp),
-	}
-	if cfg.Look != "" && cfg.LookName == "" {
-		return fmt.Errorf("look = %q needs look-name, the server name to ask for", cfg.Look)
 	}
 	// A look is the browser's way of opening a connection over the transport in
 	// use: QUIC over UDP, TLS under TCP headers.
@@ -142,22 +138,34 @@ func validateYamabikoDoc(d *conf.Doc) error {
 			return fmt.Errorf("node %q config: %w", n.Name, err)
 		}
 	}
-	if len(nodes) == 0 && configPassword(d) == "" {
+	if len(nodes) == 0 && configPassword(d) == "" && !noExit(d) {
 		return fmt.Errorf("password required (TSUBASA_PASSWORD env or password in config)")
 	}
 
 	if err := validateEndpointList(d); err != nil {
 		return err
 	}
-	switch mode := d.Str("mode", ""); {
-	case mode != "" && mode != "adapter" && mode != "proxy":
-		return fmt.Errorf("mode %q is neither adapter nor proxy", mode)
-	case mode == "proxy" && proxyListen(d) == "":
+	mode := d.Str("mode", "")
+	socksListen := strings.TrimSpace(d.Str("socks-listen", ""))
+	tproxyListenRaw := strings.TrimSpace(d.Str("tproxy.listen", ""))
+	switch {
+	case mode != "" && mode != "adapter" && mode != "proxy" && mode != "tproxy":
+		return fmt.Errorf("mode %q is neither adapter, proxy nor tproxy", mode)
+	case mode == "proxy" && socksListen == "":
 		return fmt.Errorf(`mode = "proxy" needs socks-listen, where it listens`)
+	case mode == "tproxy" && tproxyListenRaw == "":
+		return fmt.Errorf(`mode = "tproxy" needs tproxy.listen, where its transparent sockets bind`)
+	case socksListen != "" && tproxyListenRaw != "":
+		return fmt.Errorf(`both socks-listen and tproxy.listen are set; set mode = "proxy" or mode = "tproxy"`)
+	}
+	if tproxyListenRaw != "" {
+		if _, err := normalizeTProxyListen(tproxyListenRaw); err != nil {
+			return fmt.Errorf("tproxy.listen: %w", err)
+		}
 	}
 	tunAddr := strings.TrimSpace(d.Str("tun-addr", ""))
 	if tunAddr == "" {
-		if proxyListen(d) == "" {
+		if proxyListen(d) == "" && tproxyListen(d) == "" {
 			return fmt.Errorf("tun-addr required")
 		}
 		tunAddr = socksTunAddr // SOCKS mode's internal netstack default
@@ -215,36 +223,29 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	if _, err := prefixList(d, "gateway.lan"); err != nil {
 		return err
 	}
+	if lans, err := prefixList(d, "tproxy.lan"); err != nil {
+		return err
+	} else {
+		for _, p := range lans {
+			if !p.Addr().Is4() {
+				return fmt.Errorf("tproxy.lan: %v is not an IPv4 network", p)
+			}
+		}
+	}
 	if d.Bool("gateway.enabled", false) && proxyListen(d) != "" && d.Str("mode", "") == "" {
 		return fmt.Errorf("gateway.enabled needs the network adapter (tun-addr), not socks-listen")
 	}
-	lanes, err := validateLanes(d)
-	if err != nil {
+	if err := validateLanes(d); err != nil {
 		return err
 	}
-	addrRules, nameRuleLines := splitRules(d.Strs("route.rules"))
-	_, addrRules, err = splitLaneRules(addrRules, lanes) // those that name a lane are the lanes'
-	if err != nil {
+	if _, err := readRules(d, "", false); err != nil {
 		return err
-	}
-	p, err := appPolicy(d, addrRules)
-	if err != nil {
-		return err
-	}
-	for _, line := range nameRuleLines {
-		if err := names.CheckRule(line, laneNames(lanes)...); err != nil {
-			return fmt.Errorf("route rule: %w", err)
-		}
 	}
 	if _, err := parseNamesConfig(d); err != nil {
 		return err
 	}
-	if !p.Empty() || d.Has("apps.smart-dns") {
-		if _, err := parseIPv4ConfigAddr("apps.smart-dns", d.Str("apps.smart-dns", "1.1.1.1"), "1.1.1.1"); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err = proxyResolver(d)
+	return err
 }
 
 func usableIPv4Host(pfx netip.Prefix) bool {
@@ -272,6 +273,12 @@ func usableIPv4Host(pfx netip.Prefix) bool {
 }
 
 func validateEndpointList(d *conf.Doc) error {
+	if noExit(d) {
+		if active := configActive(d); active != "" {
+			return fmt.Errorf("active exit %q does not exist", active)
+		}
+		return nil
+	}
 	nodes, err := nodesFromDoc(d)
 	if err != nil {
 		return err
@@ -287,11 +294,14 @@ func validateEndpointList(d *conf.Doc) error {
 				return fmt.Errorf("node %q has no password and no global password is configured", n.Name)
 			}
 		}
-		if active := strings.TrimSpace(d.Str("active", "")); active != "" && !seen[active] {
+		if active := configActive(d); active != "" && !seen[active] {
 			return fmt.Errorf("active node %q does not exist", active)
 		}
 		if proxyListen(d) != "" {
 			return fmt.Errorf("socks-listen needs exits/server; nodes are not supported in socks mode yet")
+		}
+		if tproxyListen(d) != "" {
+			return fmt.Errorf("tproxy mode needs exits/server; nodes are not supported in tproxy mode yet")
 		}
 		return nil
 	}
@@ -314,7 +324,7 @@ func validateEndpointList(d *conf.Doc) error {
 			count++
 		}
 		if count > 0 {
-			if active := strings.TrimSpace(d.Str("active", "")); active != "" && !seen[active] {
+			if active := configActive(d); active != "" && !seen[active] {
 				return fmt.Errorf("active exit %q does not exist", active)
 			}
 			return nil
@@ -340,10 +350,28 @@ func validateEndpointList(d *conf.Doc) error {
 	if count == 0 {
 		return fmt.Errorf(`no exits configured (set exits=["name=host:port",...] or server="host:port")`)
 	}
-	if active := strings.TrimSpace(d.Str("active", "")); active != "" && !seen[active] {
+	if active := configActive(d); active != "" && !seen[active] {
 		return fmt.Errorf("active server %q does not exist", active)
 	}
 	return nil
+}
+
+// noExit says whether a configuration names no exit and may do without: one that has
+// this machine in a network of its owner's (mesh.dir), or says in so many words that
+// there is none (nodes = []), and has not just left it out.
+func noExit(d *conf.Doc) bool {
+	return proxyListen(d) == "" && len(d.Strs("nodes"))+len(d.Strs("exits"))+len(d.Strs("server")) == 0 &&
+		(d.Str("mesh.dir", "") != "" || d.Has("nodes") || d.Has("exits"))
+}
+
+// configActive is the exit of the config that a run starts on, "" for its first: the
+// one it names, unless that is a machine of the network (meshexit.go), of which the
+// config cannot say whether there is one.
+func configActive(d *conf.Doc) string {
+	if active := strings.TrimSpace(d.Str("active", "")); !goesInside(active) {
+		return active
+	}
+	return ""
 }
 
 func validateHostPort(addr string) error {
